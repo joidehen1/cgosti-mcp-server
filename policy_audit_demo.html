@@ -267,8 +267,8 @@
     <button class="btn btn-report" id="reportBtn" onclick="generateReport()" disabled>GENERATE AUDIT REPORT</button>
   </div>
   <div class="option-row">
-    <label><input type="checkbox" id="doText" checked> Text comparison (word for word)</label>
-    <label><input type="checkbox" id="doCgosti" checked> CGOSTI comparison (structure, by meaning)</label>
+    <label><input type="radio" name="compareType" id="doText" checked> Text comparison (word for word)</label>
+    <label><input type="radio" name="compareType" id="doCgosti"> CGOSTI comparison (structure, by meaning)</label>
   </div>
 
   <div class="status-line" id="statusLine"></div>
@@ -348,7 +348,7 @@
 
   function selectedCompare() {
     var t = document.getElementById('doText').checked, c = document.getElementById('doCgosti').checked;
-    return t && c ? 'both' : (c ? 'cgosti' : (t ? 'text' : ''));
+    return c ? 'cgosti' : 'text';
   }
 
   function resetResults() {
@@ -365,7 +365,6 @@
     const subject = document.getElementById('subjectText').value.trim();
     if (!source || !subject) { setStatus('⚠ Please provide both a Baseline run and a Later run before transforming.'); return; }
     const compare = selectedCompare();
-    if (!compare) { setStatus('⚠ Tick at least one comparison (text or CGOSTI).'); return; }
     const btn = document.getElementById('transformBtn');
     btn.disabled = true;
     setStatus(compare === 'text'
