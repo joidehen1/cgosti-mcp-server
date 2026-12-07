@@ -236,7 +236,7 @@
 </header>
 
 <main>
-  <div class="tagline">Compare a Baseline run (the first AI-generated version of a document) against a Later run (a later version of the same document). Two comparisons, each with its own Compliant / Non Compliant verdict. The text comparison is strictly word for word: only identical text is a Match, and every difference is classified as Changed, Missing, Drifted, Mixed or Duplicate. The CGOSTI comparison builds the CGOSTI structure of each run and compares them layer by layer: the same meaning in different words is a Match, and every structure item is coloured by its verdict.</div>
+  <div class="tagline">Compare a Baseline run (the first AI-generated version of a document) against a Later run (a later version of the same document). Two comparisons, each with its own Compliant / Non Compliant verdict. The text comparison is strictly word for word: only identical text is a Match, and every difference is classified as Changed, Missing, Drifted, Mixed or Duplicate. The CGOSTI comparison extracts the CGOSTI layers each run contains, in the run's own words, and compares them layer by layer: the same meaning in different words is a Match, and every item is coloured by its verdict. If a run contains no CGOSTI, the page says so.</div>
 
   <div class="grid-two">
     <div class="doc-panel source">
@@ -283,11 +283,11 @@
     </div>
     <div class="structure-grid" id="structureGrid">
       <div class="structure-panel source">
-        <div class="structure-panel-title">BASELINE RUN — CGOSTI STRUCTURE</div>
+        <div class="structure-panel-title">BASELINE RUN — CGOSTI FOUND</div>
         <div id="sourceStructureBody"></div>
       </div>
       <div class="structure-panel subject">
-        <div class="structure-panel-title">LATER RUN — CGOSTI STRUCTURE</div>
+        <div class="structure-panel-title">LATER RUN — CGOSTI FOUND</div>
         <div id="subjectStructureBody"></div>
       </div>
     </div>
@@ -328,8 +328,8 @@
     { key: 'duplicate', label: 'Duplicate', icon: '🟣' }
   ];
   const LAYERS = [
-    { key: 'goal', label: 'GOAL' }, { key: 'objectives', label: 'OBJECTIVES' },
-    { key: 'strategy', label: 'STRATEGY' }, { key: 'tactics', label: 'TACTICS' }
+    { key: 'connecting', label: 'CONNECTING' }, { key: 'goal', label: 'GOAL' }, { key: 'objectives', label: 'OBJECTIVES' },
+    { key: 'strategy', label: 'STRATEGY' }, { key: 'tactics', label: 'TACTICS' }, { key: 'innovation', label: 'INNOVATION' }
   ];
 
   function handleFileUpload(input, targetId) {
@@ -440,7 +440,7 @@
           html += '<div class="' + cls + '" data-finding="' + fid + '" onclick="focusFinding(this)">' + tag + escapeHtml(i.text) + '</div>';
         });
       });
-      return html || '<div class="struct-line">CGOSTI structure could not be built for this run. The text comparison is not affected (see the notice above).</div>';
+      return html || '<div class="struct-line">No CGOSTI was found in this run.</div>';
     }
     document.getElementById('sourceStructureBody').innerHTML = build(items.source || []);
     document.getElementById('subjectStructureBody').innerHTML = build(items.subject || []);
@@ -498,7 +498,7 @@
     if (hasText) verdictTag('tvText', data.audit);
     if (data.cgosti_audit) {
       document.getElementById('paneCgosti').innerHTML = paneHtml('cgosti', data.cgosti_audit,
-        'CGOSTI comparison — the two CGOSTI structures compared layer by layer. The same meaning in different words is a Match. Every item in the structures above is coloured by its verdict; click one to jump to its finding.');
+        'CGOSTI comparison — the CGOSTI layers found in each document, in the document’s own wording, compared layer by layer. The same meaning in different words is a Match. Layers a document does not contain are not compared. Every item above is coloured by its verdict; click one to jump to its finding.');
       verdictTag('tvCgosti', data.cgosti_audit);
     } else if (hasCg) {
       document.getElementById('paneCgosti').innerHTML = '<div class="pane-error">' + escapeHtml(data.cgosti_error || 'The CGOSTI comparison did not return a result.') + '</div>';

@@ -942,7 +942,7 @@ Return ONLY valid JSON. No markdown. No backticks. Keys:
 
 SYSTEM_PROMPT_AUDIT_CGOSTI = """You are the CGOSTI Document Audit Comparator for Mighty Units Ltd.
 
-You are given two lists of CGOSTI structure items (Goal, Objective, Strategy and Tactic items). Each list was built from one of two versions of a document, usually two AI-generated versions of the same document produced at different times: the BASELINE run (the reference) and the LATER run. Every item that appears word-for-word in both has ALREADY been matched and removed. You only see the items that were not matched word-for-word. Each item starts with its layer name. Only pair items of the SAME layer. The wording of an item may differ between the two structures; what counts is the meaning. Decide what each remaining item is.
+You are given two lists of CGOSTI items (Connecting, Goal, Objective, Strategy, Tactic and Innovation items). Each item is a passage copied word for word from one of two versions of a document, usually two AI-generated versions of the same document produced at different times: the BASELINE run (the reference) and the LATER run. Every item that appears word-for-word in both has ALREADY been matched and removed. You only see the items that were not matched word-for-word. Each item starts with its layer name. Only pair items of the SAME layer. The wording of an item may differ between the two structures; what counts is the meaning. Decide what each remaining item is.
 
 Each item has an id: S1, S2, ... for the BASELINE run and T1, T2, ... for the LATER run.
 
@@ -957,7 +957,9 @@ Classify every item into exactly one finding, using these six statuses:
 
 Precedence when more than one status could apply: duplicate, mixed, changed, match, missing, drifted. Apply the first that fits.
 
-Be strict. If any value, number, date, name, status, quantity, condition, negation or requirement differs, the status is "changed", not "match". Only use "match" when the meaning is genuinely the same. Never pair items by their position in the list; pair them by what they are about. An item that has a close counterpart in the other list is "match" or "changed", not "missing" plus "drifted".
+The passages are the documents' own wording, so the wording will differ between the two runs: punctuation, word order, and small words or details that do not change what is being said, offered, asked or required (for example "an appointment for a live demonstration" and "a live demonstration") are NOT differences. Use "match" when the same thing is stated, offered, asked or required. Use "changed" only when a fact, number, date, name, status, quantity, condition, negation or commitment really differs. Never pair items by their position in the list; pair them by what they are about. An item that has a close counterpart in the other list is "match" or "changed", not "missing" plus "drifted".
+
+The same passage may legitimately appear under two layers (for example Goal and Connecting). That is NOT a duplicate or mixed finding. Duplicate and mixed apply only to items of the SAME layer inside ONE list.
 
 Every id must appear in exactly one finding. A first occurrence that a duplicate or mixed finding refers to must also appear in its own finding (match, changed, missing or drifted). Do not invent ids. Do not quote the text; refer to items by id only in the id fields. Never write an id (such as S1 or T2) inside a recommendation or the summary; describe an item by its field name or its meaning instead.
 
@@ -1408,6 +1410,107 @@ def _audit_summary(audit, n_src, n_sub, overview, kind="text"):
     return text
 
 
+SYSTEM_PROMPT_EXTRACT = """You are the CGOSTI Extractor for Mighty Units Ltd.
+
+CGOSTI has six layers: Connecting, Goal, Objectives, Strategy, Tactics, Innovation. You are given two documents, the BASELINE and the LATER run. For each document, find which CGOSTI layers the document ACTUALLY contains and copy out the document's own wording for each. You do not build a structure, you do not complete missing layers and you do not summarise.
+
+What the layers mean:
+- connecting: what the document links to or brings in from outside itself: other tools, systems, frameworks, people, standards or context that something is connected to or deployed on.
+- goal: the overall purpose, what the writer wants to achieve, deliver or find out.
+- objectives: the specific outcomes, components or things that must exist or be achieved to reach the goal.
+- strategy: the approach, or the sequence or flow, by which the goal is pursued.
+- tactics: the concrete actions, steps or tasks to be carried out.
+- innovation: new, different or improved ideas or ways of doing something that the document introduces.
+
+Rules:
+1. Include a layer only if the document clearly contains it. Many documents contain only some layers; leave every other layer as an empty list. Never invent, infer or fill gaps.
+2. Every extract MUST be copied exactly, character for character, from the document: a whole sentence or clause. Never reword, shorten, correct, merge, translate or add to it.
+3. One passage may be listed under more than one layer when it genuinely serves both (for example a sentence that states a goal and also connects to other tools).
+4. Never list the same passage twice under the same layer. Keep the document's own order inside each layer.
+5. Treat the two documents the same way: if both contain a passage that says the same thing in different words, place it in the same layer in both.
+6. If a document contains no CGOSTI layer at all, set present to false and leave all its layers empty.
+
+Return ONLY valid JSON. No markdown. No backticks. Keys:
+  baseline: {"present": true or false, "layers": {"connecting": [], "goal": [], "objectives": [], "strategy": [], "tactics": [], "innovation": []}, "note": "one short sentence naming the layers found"}
+  later: the same shape."""
+
+EXTRACT_KEYS = ("connecting", "goal", "objectives", "strategy", "tactics", "innovation")
+
+
+def _squash(s):
+    return " ".join(str(s).split())
+
+
+def _clean_extraction(doc, entry):
+    """Keep only extracts that really are word-for-word passages of the document."""
+    layers, dropped = {}, 0
+    haystack = _squash(doc)
+    raw = entry.get("layers") if isinstance(entry, dict) else None
+    for key in EXTRACT_KEYS:
+        kept = []
+        for v in (raw.get(key) if isinstance(raw, dict) else None) or []:
+            q = _squash(v)
+            if q and q in haystack:
+                if q not in kept:
+                    kept.append(q)
+            elif q:
+                dropped += 1
+        layers[key] = kept
+    layers["present"] = any(layers[k] for k in EXTRACT_KEYS)
+    return layers, dropped
+
+
+def _extract_cgosti_pair(source, subject):
+    """Extract the CGOSTI layers each document contains, in the documents' own wording.
+    Returns (source_layers, subject_layers, warnings). Cached and encrypted."""
+    same = source.strip() == subject.strip()
+    cache_key = hashlib.sha256(("extract||" + source.strip() + "||" + subject.strip()).encode("utf-8")).hexdigest()
+    if cache_key in _STRUCTURE_CACHE:
+        cached = json.loads(_fernet.decrypt(_STRUCTURE_CACHE[cache_key]).decode("utf-8"))
+        return cached["source"], cached["subject"], cached["warnings"]
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError("ANTHROPIC_API_KEY not configured on the MCP server.")
+
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    prompt = f'BASELINE document:\n"""\n{source}\n"""\n\nLATER document:\n"""\n{subject}\n"""'
+    best, problem = None, "no reply"
+    for attempt, (max_tokens, suffix) in enumerate(((4096, ""), (8192, "\n\nRespond with ONLY the JSON object. Copy every extract exactly from the document."))):
+        msg = client.messages.create(
+            model="claude-sonnet-5-5", max_tokens=max_tokens,
+            system=[{"type": "text", "text": SYSTEM_PROMPT_EXTRACT, "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": prompt + suffix}])
+        raw = _msg_text(msg).replace("```json", "").replace("```", "").strip()
+        try:
+            parsed = _extract_json(raw)
+        except json.JSONDecodeError:
+            problem = f"stop_reason={getattr(msg, 'stop_reason', '?')}, reply began {raw[:80]!r}"
+            continue
+        if not (isinstance(parsed, dict) and isinstance(parsed.get("baseline"), dict) and isinstance(parsed.get("later"), dict)):
+            problem = "reply did not have baseline and later parts"
+            continue
+        src, d1 = _clean_extraction(source, parsed["baseline"])
+        sub, d2 = _clean_extraction(subject, parsed["later"])
+        best = (src, sub, d1 + d2)
+        if d1 + d2 == 0:
+            break
+    if best is None:
+        raise RuntimeError("CGOSTI extraction reply was not usable: " + problem)
+    src, sub, dropped = best
+    warnings = []
+    if dropped:
+        warnings.append(f"{dropped} extracted passage(s) were not exact copies of the document and were left out.")
+    _STRUCTURE_CACHE[cache_key] = _fernet.encrypt(json.dumps({"source": src, "subject": sub, "warnings": warnings}).encode("utf-8"))
+    return src, sub, warnings
+
+
+def _safe_extract_pair(source, subject):
+    try:
+        return _extract_cgosti_pair(source, subject), None
+    except Exception as e:
+        detail = str(e)[:200] if isinstance(e, RuntimeError) else type(e).__name__
+        return None, f"The CGOSTI layers could not be extracted ({detail})."
+
+
 def _safe_structure(text):
     """CGOSTI structure for display only. A failure never blocks the audit."""
     try:
@@ -1417,7 +1520,7 @@ def _safe_structure(text):
         return None, f"CGOSTI structure unavailable ({detail}); the findings are not affected."
 
 
-STRUCTURE_LAYERS = [("goal", "Goal"), ("objectives", "Objective"), ("strategy", "Strategy"), ("tactics", "Tactic")]
+STRUCTURE_LAYERS = [("connecting", "Connecting"), ("goal", "Goal"), ("objectives", "Objective"), ("strategy", "Strategy"), ("tactics", "Tactic"), ("innovation", "Innovation")]
 
 
 def _structure_units(structure):
@@ -1527,18 +1630,20 @@ def run_audit_compare(source, subject, include_structure=False, compare="text"):
             return {"error": "Both documents need readable content."}
         plan = _deterministic_audit(src_units, sub_units, src_mode == "json" and sub_mode == "json", src_rep, sub_rep)
 
-    same_text = (source or "").strip() == (subject or "").strip()
-    want_structure = bool(include_structure) or do_cgosti
-    structure_info = {"built": want_structure,
+    structure_info = {"built": bool(include_structure) or do_cgosti,
                       "reason": "requested" if include_structure else ("needed for the CGOSTI comparison" if do_cgosti else None)}
 
     judged = None
     source_structure = subject_structure = None
+    structure_warnings = []
+    extract_failure = None
     with ThreadPoolExecutor(max_workers=3) as executor:
-        f_src = f_sub = None
-        if want_structure:
+        f_pair = f_src = f_sub = None
+        if do_cgosti:
+            f_pair = executor.submit(_safe_extract_pair, source, subject)
+        elif include_structure:
             f_src = executor.submit(_safe_structure, source)
-            f_sub = f_src if same_text else executor.submit(_safe_structure, subject)
+            f_sub = f_src if (source or "").strip() == (subject or "").strip() else executor.submit(_safe_structure, subject)
         f_llm = None
         if plan and plan["needs_llm"]:
             f_llm = executor.submit(_judge_leftovers, plan["left_src"], plan["left_sub"])
@@ -1547,10 +1652,15 @@ def run_audit_compare(source, subject, include_structure=False, compare="text"):
             early = _lone_candidates(plan["findings"])
             if early:
                 f_lone = executor.submit(_check_lone_items, early, src_units, sub_units)
-        if f_src is not None:
+        if f_pair is not None:
+            pair, extract_failure = f_pair.result()
+            if pair:
+                source_structure, subject_structure, w_ex = pair
+                structure_warnings.extend(w_ex)
+        elif f_src is not None:
             source_structure, w_src = f_src.result()
             subject_structure, w_sub = f_sub.result()
-            warnings.extend(w for w in (w_src, w_sub) if w)
+            structure_warnings.extend(w for w in (w_src, w_sub) if w)
         if f_llm is not None:
             try:
                 judged = f_llm.result()
@@ -1595,20 +1705,34 @@ def run_audit_compare(source, subject, include_structure=False, compare="text"):
         result["warnings"] = warnings
 
     if do_cgosti:
-        if source_structure and subject_structure:
-            try:
-                cg = _run_cgosti_compare(source_structure, subject_structure)
-                if "error" in cg:
-                    result["cgosti_error"] = cg["error"]
-                else:
-                    result["cgosti_audit"] = cg["audit"]
-                    result["cgosti_items"] = cg["items"]
-            except Exception:
-                import traceback; traceback.print_exc()
-                result["cgosti_error"] = "The CGOSTI structures could not be compared (the response was cut off or invalid). Try again, or use shorter documents."
+        if extract_failure:
+            result["cgosti_error"] = extract_failure + " The text comparison is not affected."
+        elif not (source_structure and subject_structure):
+            result["cgosti_error"] = "The CGOSTI comparison could not read the CGOSTI layers of the documents."
         else:
-            result["cgosti_error"] = "The CGOSTI comparison needs both structures, and at least one could not be built. The text comparison is not affected."
+            none_in = [name for name, st in (("Baseline run", source_structure), ("Later run", subject_structure)) if not st.get("present")]
+            if none_in:
+                result["cgosti_none"] = {"source": not source_structure.get("present"), "subject": not subject_structure.get("present")}
+                result["cgosti_error"] = ("No CGOSTI was found in the " + " or the ".join(none_in)
+                                          + ", so there is nothing to compare. A CGOSTI comparison needs at least one CGOSTI layer "
+                                          "(Connecting, Goal, Objectives, Strategy, Tactics or Innovation) in each document.")
+            else:
+                try:
+                    cg = _run_cgosti_compare(source_structure, subject_structure)
+                    if "error" in cg:
+                        result["cgosti_error"] = cg["error"]
+                    else:
+                        result["cgosti_audit"] = cg["audit"]
+                        result["cgosti_items"] = cg["items"]
+                        if structure_warnings:
+                            cg["audit"]["warnings"] = list(dict.fromkeys(cg["audit"].get("warnings", []) + structure_warnings))
+                        structure_warnings = []
+                except Exception:
+                    import traceback; traceback.print_exc()
+                    result["cgosti_error"] = "The CGOSTI layers could not be compared (the response was cut off or invalid). Try again, or use shorter documents."
 
+    if structure_warnings:
+        result["warnings"] = list(dict.fromkeys(result.get("warnings", []) + structure_warnings))
     return result
 
 
