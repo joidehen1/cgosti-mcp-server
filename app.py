@@ -495,12 +495,12 @@ TOOLS = [
     {
         "name": "cgosti_audit_compare",
         "description": (
-            "Compare a Source document (the canonical policy baseline) against a "
-            "Subject document (the document under audit), and classify every CGOSTI "
-            "element as Match, Drifted, or Missing/Mixed. Use this to audit a document "
-            "against a baseline — for example, checking whether a regional or legacy "
-            "policy still matches the master version, or whether a compliance document "
-            "has drifted from its source of truth."
+            "Compare a Source document (the canonical baseline) against a Subject "
+            "document (the document under audit), word for word. Only identical text is a "
+            "Match; every difference is classified as Changed, Missing, Drifted, Mixed or "
+            "Duplicate, and the verdict is Compliant only if everything is identical. Use "
+            "this to catch any variation between two versions of a document, for example "
+            "two AI-generated runs produced at different times."
         ),
         "inputSchema": {
             "type": "object",
@@ -887,6 +887,10 @@ def _finalise_audit(audit, dedupe=True):
 #  10. A Mixed or Duplicate item that also has no counterpart in the other
 #      document carries a second label (Drifted if it is in the later run,
 #      Missing if it is in the baseline) and is counted under both.
+#  11. TWO COMPARISONS (compare = "text" | "cgosti" | "both"): the text comparison is strict word for
+#      word (reworded text is Changed, never Match). The CGOSTI comparison compares the two structures
+#      layer by layer, accepts same-meaning rewording as Match, and returns a status for every structure
+#      item (cgosti_items) so the page can colour the CGOSTI presentation.
 # ═══════════════════════════════════════════════════════════════════════════
 
 # Exact repeats of plain-text lines shorter than this many words are not flagged
@@ -900,6 +904,7 @@ AUDIT_RECOMMENDATIONS = {
     "missing": "Present in the baseline run but absent from the later run. Restore it, or confirm the omission is intended.",
     "drifted": "New in the later run with no counterpart in the baseline run. Confirm it is intended, or remove it.",
     "changed": "Same field, different value or meaning between the runs. Confirm which version is correct.",
+    "reworded": "Same content in different wording. The strict text comparison counts any wording change; confirm it is acceptable.",
     "duplicate": "Repeated within the same document. Remove the repeat.",
     "mixed": "Different names carry the same meaning within the same document. Use one consistent name.",
 }
@@ -907,6 +912,37 @@ AUDIT_RECOMMENDATIONS = {
 SYSTEM_PROMPT_AUDIT_LEFTOVER = """You are the CGOSTI Document Audit Comparator for Mighty Units Ltd.
 
 You are given two lists of items taken from two versions of a document. They are usually two AI-generated versions of the same document produced at different times: the BASELINE run (the reference) and the LATER run. Every item that appears word-for-word in both has ALREADY been matched and removed. You only see the items that were not matched word-for-word. Decide what each remaining item is.
+
+Each item has an id: S1, S2, ... for the BASELINE run and T1, T2, ... for the LATER run.
+
+Classify every item into exactly one finding, using these six statuses:
+
+- "match" is NOT available in this comparison. This is a strict word-for-word text comparison, so an item that is not identical to its counterpart is never a match.
+- "changed": a BASELINE item and a LATER item are about the same field or topic but are not word-for-word identical. ANY difference counts: different wording, punctuation or word order, a different field name, or a different number, date, name, status value, quantity, condition, negation or requirement. In the recommendation, say whether only the wording differs or the meaning differs. Provide both ids.
+- "missing": a BASELINE item with no counterpart in the LATER list. Provide the S id only.
+- "drifted": a LATER item with no counterpart in the BASELINE list. Provide the T id only.
+- "duplicate": inside ONE list, the SAME field name or topic carries the SAME meaning more than once. Report every repeat after the first. Put the repeat's id in source_ids (if the repeat is in the BASELINE list) or subject_ids (if in the LATER list), and put the id of the first occurrence in related_id. Never mix sides in a duplicate finding.
+- "mixed": inside ONE list, DIFFERENT field names or labels carry the SAME meaning. Report every later one the same way as duplicate, with related_id set to the first.
+
+Precedence when more than one status could apply: duplicate, mixed, changed, missing, drifted. Apply the first that fits.
+
+Be strict. Never pair items by their position in the list; pair them by what they are about. An item that has a close counterpart in the other list is "changed", not "missing" plus "drifted".
+
+Every id must appear in exactly one finding. A first occurrence that a duplicate or mixed finding refers to must also appear in its own finding (changed, missing or drifted). Do not invent ids. Do not quote the text; refer to items by id only in the id fields. Never write an id (such as S1 or T2) inside a recommendation or the summary; describe an item by its field name or its meaning instead.
+
+Return ONLY valid JSON. No markdown. No backticks. Keys:
+  findings: array of objects, each with:
+    status: one of "changed","missing","drifted","duplicate","mixed"
+    source_ids: array of S ids (may be empty)
+    subject_ids: array of T ids (may be empty)
+    related_id: string — the first occurrence's id for duplicate/mixed, otherwise ""
+    recommendation: one concise sentence for every finding
+  summary: one to three sentences describing HOW the two runs differ. Do not restate the matches."""
+
+
+SYSTEM_PROMPT_AUDIT_CGOSTI = """You are the CGOSTI Document Audit Comparator for Mighty Units Ltd.
+
+You are given two lists of CGOSTI structure items (Goal, Objective, Strategy and Tactic items). Each list was built from one of two versions of a document, usually two AI-generated versions of the same document produced at different times: the BASELINE run (the reference) and the LATER run. Every item that appears word-for-word in both has ALREADY been matched and removed. You only see the items that were not matched word-for-word. Each item starts with its layer name. Only pair items of the SAME layer. The wording of an item may differ between the two structures; what counts is the meaning. Decide what each remaining item is.
 
 Each item has an id: S1, S2, ... for the BASELINE run and T1, T2, ... for the LATER run.
 
@@ -1159,7 +1195,7 @@ def _deterministic_audit(src_units, sub_units, json_both, src_repeats=(), sub_re
     return {"findings": findings, "left_src": left_src, "left_sub": left_sub, "needs_llm": needs_llm}
 
 
-def _judge_leftovers(left_src, left_sub):
+def _judge_leftovers(left_src, left_sub, system_prompt=None):
     """Ask Claude to classify only the items that did not match word-for-word."""
     src_ids = {f"S{i + 1}": u for i, u in enumerate(left_src)}
     sub_ids = {f"T{i + 1}": u for i, u in enumerate(left_sub)}
@@ -1172,7 +1208,7 @@ def _judge_leftovers(left_src, left_sub):
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     msg = client.messages.create(
         model="claude-sonnet-5-5", max_tokens=8192,
-        system=[{"type": "text", "text": SYSTEM_PROMPT_AUDIT_LEFTOVER, "cache_control": {"type": "ephemeral"}}],
+        system=[{"type": "text", "text": system_prompt or SYSTEM_PROMPT_AUDIT_LEFTOVER, "cache_control": {"type": "ephemeral"}}],
         messages=[{"role": "user", "content": listing}],
     )
     raw = _msg_text(msg).replace("```json", "").replace("```", "").strip()
@@ -1187,7 +1223,7 @@ def _replace_ids(text, all_ids):
     return re.sub(r"\b([ST]\d{1,4})\b", sub, text or "")
 
 
-def _apply_judgement(judged, src_ids, sub_ids):
+def _apply_judgement(judged, src_ids, sub_ids, allow_match=True):
     """Turn Claude's id-based answer into findings. Every leftover item ends
     up in exactly one finding, whatever Claude returned."""
     findings, warnings, used = [], [], set()
@@ -1216,6 +1252,10 @@ def _apply_judgement(judged, src_ids, sub_ids):
                 findings.append(_audit_finding(status, sub=[sub_ids[k]], related=related, rec=rec, doc="subject",
                                                also=["drifted"]))
         elif status in ("match", "changed"):
+            if status == "match" and not allow_match:
+                # strict text comparison: only word-for-word identical text is a Match
+                status = "changed"
+                rec = rec or rec_for["reworded"]
             if s_keys and t_keys:
                 findings.append(_audit_finding(status, src=[src_ids[k] for k in s_keys],
                                                sub=[sub_ids[k] for k in t_keys], rec=rec))
@@ -1347,14 +1387,18 @@ def _apply_lone(findings, verdicts):
                                          also=[f["status"]])   # it was Missing / Drifted before the extra check
 
 
-def _audit_summary(audit, n_src, n_sub, overview):
+def _audit_summary(audit, n_src, n_sub, overview, kind="text"):
     labels = [("missing", "missing"), ("changed", "changed"), ("drifted", "drifted"),
               ("mixed", "mixed"), ("duplicate", "duplicate")]
     if audit["verdict"] == "Compliant":
-        text = f"The later run matches the baseline run on every item ({n_src} baseline items, {n_sub} later-run items compared)."
+        if kind == "cgosti":
+            text = f"The two CGOSTI structures match on every item ({n_src} baseline items, {n_sub} later-run items compared)."
+        else:
+            text = f"The later run is word-for-word identical to the baseline run ({n_src} baseline items, {n_sub} later-run items compared)."
     else:
         bits = [f"{audit[k + '_count']} {name}" for k, name in labels if audit.get(k + "_count")]
-        text = (f"Compared {n_src} baseline items with {n_sub} later-run items: "
+        what = "structure items" if kind == "cgosti" else "items"
+        text = (f"Compared {n_src} baseline {what} with {n_sub} later-run {what}: "
                 f"{audit['match_count']} matched; " + (", ".join(bits) if bits else "no other findings") + ".")
     dual = sum(1 for f in audit["findings"] if f.get("also"))
     if dual:
@@ -1373,36 +1417,120 @@ def _safe_structure(text):
         return None, f"CGOSTI structure unavailable ({detail}); the findings are not affected."
 
 
-def run_audit_compare(source, subject, include_structure=False):
+STRUCTURE_LAYERS = [("goal", "Goal"), ("objectives", "Objective"), ("strategy", "Strategy"), ("tactics", "Tactic")]
+
+
+def _structure_units(structure):
+    """Items of a CGOSTI structure (goal, objectives, strategy, tactics) as comparable units."""
+    units = []
+    for key, label in STRUCTURE_LAYERS:
+        value = (structure or {}).get(key)
+        values = value if isinstance(value, list) else ([value] if value else [])
+        for v in values:
+            text = _norm_unit(v)
+            if text:
+                units.append({"text": f"{label}: {text}", "path": None, "section": key,
+                              "pos": len(units), "layer": key, "value": text})
+    return units
+
+
+def _run_cgosti_compare(source_structure, subject_structure):
+    """The CGOSTI comparison: the two structures compared item by item, layer by layer.
+    Reworded items with the same meaning are a Match. Returns the audit plus one
+    status per structure item so the page can colour the presentation."""
+    src_units = _structure_units(source_structure)
+    sub_units = _structure_units(subject_structure)
+    if not src_units or not sub_units:
+        return {"error": "Both CGOSTI structures need readable content."}
+
+    plan = _deterministic_audit(src_units, sub_units, False)
+    findings = list(plan["findings"])
+    warnings, overview = [], ""
+    if plan["needs_llm"]:
+        judged = _judge_leftovers(plan["left_src"], plan["left_sub"], SYSTEM_PROMPT_AUDIT_CGOSTI)
+        extra, judge_warnings, overview = _apply_judgement(*judged, allow_match=True)
+        findings.extend(extra)
+        warnings.extend(judge_warnings)
+    try:
+        cands = _lone_candidates(findings)
+        _apply_lone(findings, _check_lone_items(cands, src_units, sub_units) if cands else {})
+    except Exception:
+        warnings.append("Could not check whether missing or drifted structure items repeat another item's meaning; they are reported as Missing or Drifted.")
+
+    findings.sort(key=lambda f: f["_order"])
+    where_src, where_sub = {}, {}
+    for i, f in enumerate(findings):
+        for u in f["_u_src"]:
+            where_src[id(u)] = i
+        for u in f["_u_sub"]:
+            where_sub[id(u)] = i
+
+    def items_for(units, where):
+        out = []
+        for u in units:
+            i = where.get(id(u))
+            f = findings[i] if i is not None else None
+            out.append({"idx": u["pos"], "layer": u["layer"], "text": u["value"],
+                        "status": f["status"] if f else None,
+                        "also": list(f.get("also") or []) if f else [], "finding": i})
+        return out
+
+    items = {"source": items_for(src_units, where_src), "subject": items_for(sub_units, where_sub)}
+    for f in findings:
+        for private in ("_order", "_u_src", "_u_sub"):
+            f.pop(private, None)
+
+    audit = _finalise_audit({"findings": findings}, dedupe=False)
+    audit["summary"] = _audit_summary(audit, len(src_units), len(sub_units), overview, "cgosti")
+    audit["warnings"] = list(dict.fromkeys(audit.get("warnings", []) + warnings))
+    if not audit["warnings"]:
+        audit.pop("warnings")
+    return {"audit": audit, "items": items}
+
+
+def run_audit_compare(source, subject, include_structure=False, compare="text"):
     """
-    Core document-audit logic. Returns a dict (not a formatted string) so both
-    the MCP tool (call_audit_compare) and the plain HTTP route can format it.
-    The CGOSTI structure is built only if include_structure is true or Claude
-    was needed to judge items.
+    Document audit. Two comparisons, each with its own verdict:
+
+      "text"   — strict, word for word. Only identical text is a Match; any
+                 difference is Changed, Missing, Drifted, Mixed or Duplicate.
+      "cgosti" — the two documents are structured into CGOSTI and the structures
+                 are compared layer by layer. Same meaning in different wording
+                 is a Match. Every structure item carries a status for colouring.
+      "both"   — both of the above.
+
+    Returns a dict (not a formatted string) so the MCP tool (call_audit_compare)
+    and the HTTP route can both format it.
     """
     if not ANTHROPIC_API_KEY:
         return {"error": "ANTHROPIC_API_KEY not configured on the MCP server."}
-
-    src_units, src_mode, src_rep, src_note = _parse_units(source)
-    sub_units, sub_mode, sub_rep, sub_note = _parse_units(subject)
-    warnings = []
-    for label, note in (("baseline run", src_note), ("later run", sub_note)):
-        if note:
-            warnings.append(f"The {label} looks like JSON but is {note}.")
-    if src_mode != sub_mode:
-        # Only one side parsed as JSON: compare both as plain text so the
-        # formats line up.
-        src_units, src_mode, src_rep, _ = _parse_units(source, force_text=True)
-        sub_units, sub_mode, sub_rep, _ = _parse_units(subject, force_text=True)
-        warnings.append("Both runs were compared as plain text because only one of them is valid JSON.")
-    if not src_units or not sub_units:
+    compare = compare if compare in ("text", "cgosti", "both") else "text"
+    do_text = compare in ("text", "both")
+    do_cgosti = compare in ("cgosti", "both")
+    if not (source or "").strip() or not (subject or "").strip():
         return {"error": "Both documents need readable content."}
 
-    plan = _deterministic_audit(src_units, sub_units, src_mode == "json" and sub_mode == "json", src_rep, sub_rep)
+    warnings = []
+    plan, src_units, sub_units = None, [], []
+    if do_text:
+        src_units, src_mode, src_rep, src_note = _parse_units(source)
+        sub_units, sub_mode, sub_rep, sub_note = _parse_units(subject)
+        for label, note in (("baseline run", src_note), ("later run", sub_note)):
+            if note:
+                warnings.append(f"The {label} looks like JSON but is {note}.")
+        if src_mode != sub_mode:
+            # Only one side parsed as JSON: compare both as plain text so the formats line up.
+            src_units, src_mode, src_rep, _ = _parse_units(source, force_text=True)
+            sub_units, sub_mode, sub_rep, _ = _parse_units(subject, force_text=True)
+            warnings.append("Both runs were compared as plain text because only one of them is valid JSON.")
+        if not src_units or not sub_units:
+            return {"error": "Both documents need readable content."}
+        plan = _deterministic_audit(src_units, sub_units, src_mode == "json" and sub_mode == "json", src_rep, sub_rep)
+
     same_text = (source or "").strip() == (subject or "").strip()
-    want_structure = bool(include_structure) or plan["needs_llm"]
+    want_structure = bool(include_structure) or do_cgosti
     structure_info = {"built": want_structure,
-                      "reason": "requested" if include_structure else ("needed" if plan["needs_llm"] else None)}
+                      "reason": "requested" if include_structure else ("needed for the CGOSTI comparison" if do_cgosti else None)}
 
     judged = None
     source_structure = subject_structure = None
@@ -1411,9 +1539,11 @@ def run_audit_compare(source, subject, include_structure=False):
         if want_structure:
             f_src = executor.submit(_safe_structure, source)
             f_sub = f_src if same_text else executor.submit(_safe_structure, subject)
-        f_llm = executor.submit(_judge_leftovers, plan["left_src"], plan["left_sub"]) if plan["needs_llm"] else None
+        f_llm = None
+        if plan and plan["needs_llm"]:
+            f_llm = executor.submit(_judge_leftovers, plan["left_src"], plan["left_sub"])
         f_lone = None
-        if not plan["needs_llm"]:
+        if plan and not plan["needs_llm"]:
             early = _lone_candidates(plan["findings"])
             if early:
                 f_lone = executor.submit(_check_lone_items, early, src_units, sub_units)
@@ -1424,45 +1554,62 @@ def run_audit_compare(source, subject, include_structure=False):
         if f_llm is not None:
             try:
                 judged = f_llm.result()
-            except Exception as _e:
+            except Exception:
                 import traceback; traceback.print_exc()
                 return {"error": "The differing items could not be compared (the response was cut off or invalid). Try again, or use shorter documents."}
 
-    findings = list(plan["findings"])
-    overview = ""
-    if judged is not None:
-        extra, judge_warnings, overview = _apply_judgement(*judged)
-        findings.extend(extra)
-        warnings.extend(judge_warnings)
+    result = {"mode": compare, "structure": structure_info,
+              "source_structure": source_structure, "subject_structure": subject_structure}
 
-    # Extra look at lone Missing / Drifted items (Mixed or Duplicate inside their own document).
-    try:
-        if f_lone is not None:
-            verdicts = f_lone.result()
+    if do_text:
+        findings = list(plan["findings"])
+        overview = ""
+        if judged is not None:
+            extra, judge_warnings, overview = _apply_judgement(*judged, allow_match=False)
+            findings.extend(extra)
+            warnings.extend(judge_warnings)
+
+        # Extra look at lone Missing / Drifted items (Mixed or Duplicate inside their own document).
+        try:
+            if f_lone is not None:
+                verdicts = f_lone.result()
+            else:
+                cands = _lone_candidates(findings)
+                verdicts = _check_lone_items(cands, src_units, sub_units) if cands else {}
+            _apply_lone(findings, verdicts)
+        except Exception:
+            warnings.append("Could not check whether missing or drifted items repeat another item's meaning; they are reported as Missing or Drifted.")
+
+        findings.sort(key=lambda f: f["_order"])
+        for f in findings:
+            for private in ("_order", "_u_src", "_u_sub"):
+                f.pop(private, None)
+
+        audit = _finalise_audit({"findings": findings}, dedupe=False)
+        audit["summary"] = _audit_summary(audit, len(src_units), len(sub_units), overview, "text")
+        audit["warnings"] = list(dict.fromkeys(audit.get("warnings", []) + warnings))
+        if not audit["warnings"]:
+            audit.pop("warnings")
+        result["audit"] = audit
+    elif warnings:
+        result["warnings"] = warnings
+
+    if do_cgosti:
+        if source_structure and subject_structure:
+            try:
+                cg = _run_cgosti_compare(source_structure, subject_structure)
+                if "error" in cg:
+                    result["cgosti_error"] = cg["error"]
+                else:
+                    result["cgosti_audit"] = cg["audit"]
+                    result["cgosti_items"] = cg["items"]
+            except Exception:
+                import traceback; traceback.print_exc()
+                result["cgosti_error"] = "The CGOSTI structures could not be compared (the response was cut off or invalid). Try again, or use shorter documents."
         else:
-            cands = _lone_candidates(findings)
-            verdicts = _check_lone_items(cands, src_units, sub_units) if cands else {}
-        _apply_lone(findings, verdicts)
-    except Exception:
-        warnings.append("Could not check whether missing or drifted items repeat another item's meaning; they are reported as Missing or Drifted.")
+            result["cgosti_error"] = "The CGOSTI comparison needs both structures, and at least one could not be built. The text comparison is not affected."
 
-    findings.sort(key=lambda f: f["_order"])
-    for f in findings:
-        for private in ("_order", "_u_src", "_u_sub"):
-            f.pop(private, None)
-
-    audit = _finalise_audit({"findings": findings}, dedupe=False)
-    audit["summary"] = _audit_summary(audit, len(src_units), len(sub_units), overview)
-    audit["warnings"] = list(dict.fromkeys(audit.get("warnings", []) + warnings))
-    if not audit["warnings"]:
-        audit.pop("warnings")
-
-    return {
-        "source_structure": source_structure,
-        "subject_structure": subject_structure,
-        "structure": structure_info,
-        "audit": audit,
-    }
+    return result
 
 
 def call_audit_compare(source, subject):
@@ -2692,7 +2839,8 @@ def audit_compare_http():
     if not source or not subject:
         return jsonify({"error": "Both 'source' and 'subject' are required."}), 400
 
-    result = run_audit_compare(source, subject, include_structure=bool(body.get("include_structure")))
+    result = run_audit_compare(source, subject, include_structure=bool(body.get("include_structure")),
+                               compare=str(body.get("compare") or "text").strip().lower())
     if "error" in result:
         return jsonify(result), 500
     return jsonify(result)
